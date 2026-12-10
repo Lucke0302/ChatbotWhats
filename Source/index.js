@@ -1900,7 +1900,7 @@ Corre antes que alguém apague as provas, mude a versão dos fatos ou finja que 
                 await limparHistoricoAntigo();
             });
 
-            dailyJob = schedule.scheduleJob('0 0 10 * * *', async function(){
+            dailyJob = schedule.scheduleJob('0 0 9 * * *', async function(){
                 const targetCity = "Santos"; 
                 
                 try {

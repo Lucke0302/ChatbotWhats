@@ -258,24 +258,100 @@ class PescariaHandler {
         this.parqueHandler = parqueHandler;
     }
 
-    // [FASE 3] Consumo de isca/suprimento atômico: o débito só é aplicado se existir
-    // suprimento no banco (WHERE ... >= ?), então duas pescarias simultâneas não
-    // pescam de graça. O timer de regeneração reinicia quando o balde estava cheio.
-    async consumirSuprimentoPesca(userId, quantidade, now) {
-        const resultado = await this.db.run(`
-            UPDATE usuarios
-            SET pescaria_data = json_set(
-                COALESCE(NULLIF(pescaria_data, ''), '{}'),
-                '$.suprimentos',
-                CAST(COALESCE(json_extract(NULLIF(pescaria_data, ''), '$.suprimentos'), ?) AS INTEGER) - ?,
-                '$.last_supply_regen',
-                CASE WHEN CAST(COALESCE(json_extract(NULLIF(pescaria_data, ''), '$.suprimentos'), ?) AS INTEGER) >= ?
-                     THEN ? ELSE COALESCE(json_extract(NULLIF(pescaria_data, ''), '$.last_supply_regen'), ?) END
-            )
-            WHERE id_usuario = ? AND CAST(COALESCE(json_extract(NULLIF(pescaria_data, ''), '$.suprimentos'), ?) AS INTEGER) >= ?
-        `, [MAX_SUPPLIES, quantidade, MAX_SUPPLIES, MAX_SUPPLIES, now, now, userId, MAX_SUPPLIES, quantidade]);
+    // Sincroniza a regeneração passiva de suprimentos no SQLite (deve rodar dentro de transação).
+    async sincronizarSuprimentos(userId, now) {
+        const row = await this.db.get("SELECT pescaria_data FROM usuarios WHERE id_usuario = ?", [userId]);
+        let data = {};
+        if (row && row.pescaria_data) {
+            try { data = JSON.parse(row.pescaria_data); } catch (e) { data = {}; }
+        }
 
-        return !!(resultado && resultado.changes === 1);
+        const rawAtual = data.suprimentos !== undefined ? data.suprimentos : data.fishBaits;
+        const atual = (rawAtual !== undefined && rawAtual !== null && rawAtual !== '' && Number.isFinite(Number(rawAtual)))
+            ? Math.floor(Number(rawAtual))
+            : MAX_SUPPLIES;
+
+        const rawLast = data.last_supply_regen !== undefined ? data.last_supply_regen : data.last_bait_regen;
+        const lastRegen = (rawLast !== undefined && rawLast !== null && rawLast !== '' && Number.isFinite(Number(rawLast)))
+            ? Math.floor(Number(rawLast))
+            : now;
+
+        let novoSupr = atual;
+        let novoLast = lastRegen;
+
+        if (atual < MAX_SUPPLIES) {
+            const timePassed = Math.max(0, now - lastRegen);
+            const generated = Math.floor(timePassed / SUPPLY_REGEN_SECONDS);
+
+            if (generated > 0) {
+                novoSupr = Math.min(MAX_SUPPLIES, atual + generated);
+                novoLast = novoSupr >= MAX_SUPPLIES ? now : lastRegen + (generated * SUPPLY_REGEN_SECONDS);
+            }
+        } else {
+            novoLast = now;
+        }
+
+        if (
+            novoSupr !== atual ||
+            novoLast !== lastRegen ||
+            data.suprimentos === undefined ||
+            data.last_supply_regen === undefined
+        ) {
+            await setJson(this.db, 'usuarios', 'pescaria_data', userId, '$.suprimentos', novoSupr);
+            await setJson(this.db, 'usuarios', 'pescaria_data', userId, '$.last_supply_regen', novoLast);
+        }
+
+        return { suprimentos: novoSupr, last_supply_regen: novoLast };
+    }
+
+    // [FASE 3] Consumo de isca/suprimento atômico com sincronização prévia da regeneração.
+    async consumirSuprimentoPesca(userId, quantidade, now) {
+        return withTransaction(this.db, async () => {
+            const sync = await this.sincronizarSuprimentos(userId, now);
+
+            if (quantidade <= 0) {
+                return {
+                    ok: true,
+                    suprimentosRestantes: sync.suprimentos,
+                    last_supply_regen: sync.last_supply_regen
+                };
+            }
+
+            const resultado = await this.db.run(`
+                UPDATE usuarios
+                SET pescaria_data = json_set(
+                    COALESCE(NULLIF(pescaria_data, ''), '{}'),
+                    '$.suprimentos',
+                    CAST(COALESCE(json_extract(NULLIF(pescaria_data, ''), '$.suprimentos'), ?) AS INTEGER) - ?,
+                    '$.last_supply_regen',
+                    CASE WHEN CAST(COALESCE(json_extract(NULLIF(pescaria_data, ''), '$.suprimentos'), ?) AS INTEGER) >= ?
+                         THEN ? ELSE COALESCE(json_extract(NULLIF(pescaria_data, ''), '$.last_supply_regen'), ?) END
+                )
+                WHERE id_usuario = ? AND CAST(COALESCE(json_extract(NULLIF(pescaria_data, ''), '$.suprimentos'), ?) AS INTEGER) >= ?
+            `, [MAX_SUPPLIES, quantidade, MAX_SUPPLIES, MAX_SUPPLIES, now, now, userId, MAX_SUPPLIES, quantidade]);
+
+            if (!resultado || resultado.changes !== 1) {
+                return {
+                    ok: false,
+                    suprimentosRestantes: sync.suprimentos,
+                    last_supply_regen: sync.last_supply_regen
+                };
+            }
+
+            const row = await this.db.get(
+                "SELECT CAST(json_extract(NULLIF(pescaria_data, ''), '$.suprimentos') AS INTEGER) AS supr FROM usuarios WHERE id_usuario = ?",
+                [userId]
+            );
+            const suprimentosRestantes = (row && row.supr !== null && row.supr !== undefined)
+                ? row.supr
+                : Math.max(0, sync.suprimentos - quantidade);
+
+            return {
+                ok: true,
+                suprimentosRestantes,
+                last_supply_regen: sync.suprimentos >= MAX_SUPPLIES ? now : sync.last_supply_regen
+            };
+        });
     }
 
     async pescar(userId, userTag, groupId, climaAtual, sock, ctx) {
@@ -286,22 +362,17 @@ class PescariaHandler {
         let player = await this.getPlayerData(userId);
         const now = Math.floor(Date.now() / 1000);
 
-        if (player.suprimentos < 1) {
-            const nextIn = SUPPLY_REGEN_SECONDS - (now - player.last_supply_regen);
+        // [FASE 3] Sincroniza a regeneração e debita a isca atomicamente no banco.
+        const consumo = await this.consumirSuprimentoPesca(userId, 1, now);
+
+        if (!consumo.ok) {
+            const nextIn = Math.max(0, SUPPLY_REGEN_SECONDS - (now - consumo.last_supply_regen));
             const hours = Math.floor(nextIn / 3600);
             const mins = Math.floor((nextIn % 3600) / 60);
             return `${userTag}🪹 Você está sem suprimentos (Iscas/Água)!\nVocê recebe uma nova carga de energia em **${hours}h e ${mins}m**.\n_(Máximo acumulado: ${MAX_SUPPLIES})_`;
         }
 
-        player.suprimentos -= 1;
-
-        // [FASE 3] A isca é debitada por UPDATE condicional: se o consumo falhar
-        // (suprimento acabou em outra ação concorrente), a pescaria nem começa.
-        const consumiuIsca = await this.consumirSuprimentoPesca(userId, 1, now);
-
-        if (!consumiuIsca) {
-            return `${userTag}🪹 Você está sem suprimentos (Iscas/Água)! Você recebe uma nova carga de energia em breve.\n_(Máximo acumulado: ${MAX_SUPPLIES})_`;
-        }
+        player.suprimentos = consumo.suprimentosRestantes;
 
         if (mods.quebra_chance > 0 && Math.random() < mods.quebra_chance) {
             return `${userTag}🎣 **PESCARIA EM ${climaAtual.cidade.toUpperCase()}**\n_Clima: ${mods.txt}_\n_Suprimentos: ${player.suprimentos}_\n\n⛈️ **TEMPESTADE!** Uma onda gigante bateu, a linha tensionou e... **PAH!** Arrebentou tudo.\nVocê perdeu o suprimento e quase foi pro mar junto.`;
@@ -936,14 +1007,23 @@ class PescariaHandler {
             return `${userTag}💸 Saldo insuficiente, camponês! Você precisa de 🪙 **${item.price} Bostocoins** para comprar ${item.emoji} *${item.name}*, mas só tem 🪙 ${balance}.\nVai capinar um lote (!trabalhar)!`;
         }
 
-        // [FASE 3] Compra de consumível/buff atômica: débito condicional + efeito
-        // gravado na mesma transação (nada de item sem pagamento).
+        const now = Math.floor(Date.now() / 1000);
+        let suprimentosAtualizados = player.suprimentos;
+
+        // [FASE 3] Compra de consumível/buff atômica: sincroniza regeneração antes
+        // de somar iscas para o banco e a mensagem nunca divergirem.
         const comprouItem = await withTransaction(this.db, async () => {
             const debitado = await debitarSaldo(this.db, userId, item.price);
             if (!debitado) return false;
 
             if (item.type === 'instant') {
+                const sync = await this.sincronizarSuprimentos(userId, now);
                 await incrementarJson(this.db, 'usuarios', 'pescaria_data', userId, '$.suprimentos', item.effect);
+                suprimentosAtualizados = sync.suprimentos + item.effect;
+
+                if (suprimentosAtualizados >= MAX_SUPPLIES) {
+                    await setJson(this.db, 'usuarios', 'pescaria_data', userId, '$.last_supply_regen', now);
+                }
             } else if (item.type === 'buff') {
                 await setJson(this.db, 'usuarios', 'pescaria_data', userId, `$.active_items.${item.id}`, item.duration);
             }
@@ -956,7 +1036,7 @@ class PescariaHandler {
         }
 
         if (item.type === 'instant') {
-            player.suprimentos += item.effect;
+            player.suprimentos = suprimentosAtualizados;
         } else if (item.type === 'buff') {
             player.active_items[item.id] = item.duration;
         }

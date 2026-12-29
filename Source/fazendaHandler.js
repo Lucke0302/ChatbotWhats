@@ -100,28 +100,12 @@ class FazendaHandler {
         );
     }
 
-    // [FASE 3] Consumo de suprimento atômico (usado por regar/adubar e pelo parque):
-    // o débito só é aplicado se houver suprimento NO BANCO (WHERE ... >= ?), então
-    // duas ações simultâneas não consomem o mesmo suprimento duas vezes. Antes o
-    // bot lia no JS, validava e só depois gravava (suprimento infinito na correria).
+    // [FASE 3] Delega para o pescariaHandler, garantindo sincronização da
+    // regeneração passiva e débito atômico dentro da transação ativa.
     async consumirSuprimento(userId, quantidade = 1) {
         const now = Math.floor(Date.now() / 1000);
-        const maxSuprimentos = this.MAX_SUPPLY;
-
-        const resultado = await this.db.run(`
-            UPDATE usuarios
-            SET pescaria_data = json_set(
-                COALESCE(NULLIF(pescaria_data, ''), '{}'),
-                '$.suprimentos',
-                CAST(COALESCE(json_extract(NULLIF(pescaria_data, ''), '$.suprimentos'), ?) AS INTEGER) - ?,
-                '$.last_supply_regen',
-                CASE WHEN CAST(COALESCE(json_extract(NULLIF(pescaria_data, ''), '$.suprimentos'), ?) AS INTEGER) >= ?
-                     THEN ? ELSE COALESCE(json_extract(NULLIF(pescaria_data, ''), '$.last_supply_regen'), ?) END
-            )
-            WHERE id_usuario = ? AND CAST(COALESCE(json_extract(NULLIF(pescaria_data, ''), '$.suprimentos'), ?) AS INTEGER) >= ?
-        `, [maxSuprimentos, quantidade, maxSuprimentos, maxSuprimentos, now, now, userId, maxSuprimentos, quantidade]);
-
-        return !!(resultado && resultado.changes === 1);
+        const resultado = await this.pescariaHandler.consumirSuprimentoPesca(userId, quantidade, now);
+        return resultado.ok;
     }
 
     async getGroupedDispensa(userId) {

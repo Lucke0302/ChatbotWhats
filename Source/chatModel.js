@@ -14,7 +14,7 @@ const migrationCommandHandler = require('./migrarCommand');
 const ResenhaCommand = require('./resenhaCommand');
 const CasinoHandler = require('./casinoHandler');
 const PescariaHandler = require('./pescariaHandler');
-const {ParqueHandler} = require('./parqueHandler');
+const { ParqueHandler, MINERAL_CATALOG } = require('./parqueHandler');
 const { FazendaHandler } = require('./fazendaHandler');
 const { withTransaction, debitarSaldo } = require('./dbHelper');
 const StreamHandler = require('./streamHandler');
@@ -235,10 +235,21 @@ class ChatModel {
                 }
 
                 if (subCommand === 'wipe') {
-                    if (ctx.sock) {
-                        const grupos = await this.db.all("SELECT DISTINCT group_id FROM parque_dinossauros");
+                    let targetGroupId = null;
+                    const targetArg = args[2];
+
+                    if (targetArg) {
+                        targetGroupId = targetArg.toLowerCase() === 'aqui'
+                            ? await this.getNetGroupId(ctx.from)
+                            : await this.getNetGroupId(targetArg);
+                    }
+
+                    if (ctx.sendTo) {
+                        const gruposAviso = targetGroupId
+                            ? [{ group_id: targetGroupId }]
+                            : await this.db.all("SELECT DISTINCT group_id FROM parque_dinossauros");
                         
-                        for (const grupo of grupos) {
+                        for (const grupo of gruposAviso) {
                             try {
                                 await ctx.sendTo(grupo.group_id, "⏳ Iniciando colapso temporal... O BostOuroboros está despertando.");
                                 await new Promise(resolve => setTimeout(resolve, 2000));
@@ -248,7 +259,7 @@ class ChatModel {
                         }
                     }
                     
-                    return await this.executarWipeGlobal(ctx.sock);
+                    return await this.executarWipeGlobal(ctx, targetGroupId);
                 }
 
                 // CÓDIGO DA CENTRAL DE DADOS
@@ -1298,10 +1309,19 @@ class ChatModel {
         return messagesDb.map(m => `${m.nome_remetente || 'Desconhecido'}: ${m.conteudo}`).reverse().join('\n');
     }
 
-    async executarWipeGlobal(sock) {
-        console.log("🚨 [WIPE] INICIANDO PROTOCOLO DE WIPE GLOBAL...");
-        
-        const usuarios = await this.db.all("SELECT * FROM usuarios");
+    async executarWipeGlobal(ctx, targetGroupId = null) {
+        const escopo = targetGroupId ? `LOCAL (${targetGroupId})` : 'GLOBAL';
+        console.log(`🚨 [WIPE] INICIANDO PROTOCOLO DE WIPE ${escopo}...`);
+
+        const usuarios = targetGroupId
+            ? await this.db.all(`
+                SELECT DISTINCT u.*
+                FROM usuarios u
+                JOIN ranking_ofensas r ON r.id_usuario = u.id_usuario
+                WHERE r.id_conversa = ?
+            `, [targetGroupId])
+            : await this.db.all("SELECT * FROM usuarios");
+
         let veteranosRecompensados = 0;
 
         for (const u of usuarios) {
@@ -1312,7 +1332,7 @@ class ChatModel {
                 const fazendaData = await this.fazendaHandler.getFazendaData(u.id_usuario);
                 const financasData = await this.casinoHandler.processFinancas(u.id_usuario);
                 
-                let parqueData = await this.getPlayerData(u.id_usuario);
+                let parqueData = await this.parqueHandler.getPlayerData(u.id_usuario);
                 if (!parqueData) parqueData = { inventory: {} };
                 if (!parqueData.inventory) parqueData.inventory = {};
                 
@@ -1394,7 +1414,7 @@ class ChatModel {
                 `, [u.id_usuario, Math.min(descontoFazenda, 0.5), buffPesca, JSON.stringify(historicoCompleto)]);
 
                 parqueData.inventory = {};
-                await this.savePlayerData(u.id_usuario, parqueData);
+                await this.parqueHandler.savePlayerData(u.id_usuario, parqueData);
 
                 const newPescaria = { suprimentos: 10, last_supply_regen: Math.floor(Date.now() / 1000), inventory: { vara: 'bambu', barco: null } };
                 const newFinancas = {
@@ -1433,12 +1453,18 @@ class ChatModel {
         }
 
         console.log("\n🦖 [WIPE] NERFANDO OS DINOSSAUROS...");
-        await this.db.run("UPDATE parque_dinossauros SET nivel = 1, xp_atual = 0, reserva_comida = 0");
+        if (targetGroupId) {
+            await this.db.run("UPDATE parque_dinossauros SET nivel = 1, xp_atual = 0, reserva_comida = 0 WHERE group_id = ?", [targetGroupId]);
+        } else {
+            await this.db.run("UPDATE parque_dinossauros SET nivel = 1, xp_atual = 0, reserva_comida = 0");
+        }
 
         console.log("🏛️ [WIPE] ATUALIZANDO AS CONQUISTAS DOS GRUPOS...");
-        const grupos = await this.db.all("SELECT DISTINCT group_id FROM parque_dinossauros");
+        const grupos = targetGroupId
+            ? [{ group_id: targetGroupId }]
+            : await this.db.all("SELECT DISTINCT group_id FROM parque_dinossauros");
+
         for (const grupo of grupos) {
-            
             let legadoGrupo = await this.db.get("SELECT * FROM legado_grupos WHERE group_id = ?", [grupo.group_id]);
             let historicoMissoes = legadoGrupo && legadoGrupo.historico_missoes ? JSON.parse(legadoGrupo.historico_missoes) : [];
             
@@ -1484,7 +1510,7 @@ Usem \`!parque missoes\` para ver os marcos da comunidade. Trabalhem juntos para
 
         for (const grupo of grupos) {
             try {
-                if (sock) {
+                if (ctx && ctx.sendTo) {
                     await ctx.sendTo(grupo.group_id, msgApocalipse);
                     await new Promise(resolve => setTimeout(resolve, 2000));
                 }
@@ -1494,7 +1520,7 @@ Usem \`!parque missoes\` para ver os marcos da comunidade. Trabalhem juntos para
         }
 
         console.log(`✅ [WIPE] PROCESSO CONCLUÍDO! ${veteranosRecompensados} jogadores reembolsados.`);
-        return `✅ Wipe finalizado. ${veteranosRecompensados} jogadores receberam bônus de legado.`;
+        return `✅ Wipe ${escopo} finalizado. ${veteranosRecompensados} jogadores receberam bônus de legado.`;
     }
 
 
